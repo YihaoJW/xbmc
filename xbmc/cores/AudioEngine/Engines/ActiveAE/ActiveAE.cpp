@@ -1750,6 +1750,7 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
   stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
   stream->m_lateStartHandedOver = false;
   stream->m_seekStart = false;
+  stream->m_startLimit.reset();
   stream->m_syncError.Flush();
   stream->ResetFreeBuffers();
 
@@ -2826,6 +2827,9 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
     stream->m_silentSinceSyncStart = true;
     const bool seekStart{stream->m_pClock->TakeSeekStart()};
     stream->m_seekStart = m_mode != MODE_RAW && (seekStart || stream->m_seekStart);
+    double startLimit{0.0};
+    if (stream->m_pClock->TakeStartLimit(startLimit) && m_mode != MODE_RAW)
+      stream->m_startLimit = startLimit;
     stream->m_shiftPad = 0.0;
     double period{0.0};
     stream->m_syncPhaseId = stream->m_pClock->FollowSyncPhase(stream->m_syncShift, period);
@@ -3031,6 +3035,32 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
     stream->m_lastSyncError = error;
     stream->m_syncErrorBooked = true;
     CLog::Log(LOGDEBUG, "ActiveAE::SyncStream - average error of {:f}, start adjusting", error);
+  }
+
+  // audio before the start limit is muted
+  if (stream->m_startLimit)
+  {
+    CSampleBuffer* buf = stream->m_processingBuffers->m_outputSamples.front();
+    const double rate = buf->pkt->config.sample_rate;
+    const double before = buf->timestamp
+                              ? *stream->m_startLimit -
+                                    (buf->timestamp - buf->pkt_start_offset * 1000.0 / rate)
+                              : 0.0;
+    if (before <= 0)
+    {
+      CLog::Log(LOGDEBUG, LOGAUDIO, "ActiveAE::SyncStream - start limit {:.3f} reached at {:.3f}",
+                *stream->m_startLimit / 1000, (*stream->m_startLimit - before) / 1000);
+      stream->m_startLimit.reset();
+    }
+    else if (stream->m_syncState != CAESyncInfo::AESyncState::SYNC_MUTE)
+    {
+      const int frames =
+          std::min(buf->pkt->nb_samples, static_cast<int>(std::lround(before / 1000 * rate)));
+      const int bytes =
+          frames * buf->pkt->bytes_per_sample * buf->pkt->config.channels / buf->pkt->planes;
+      for (int i = 0; i < buf->pkt->planes; i++)
+        memset(buf->pkt->data[i], 0, bytes);
+    }
   }
 
   if (stream->m_syncState == CAESyncInfo::AESyncState::SYNC_MUTE)
